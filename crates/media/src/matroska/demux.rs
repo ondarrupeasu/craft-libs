@@ -18,6 +18,9 @@ use crate::matroska::track::{Sample, Track, TrackKind, gcd};
 use crate::source::{ByteSource, ReadSeekSource};
 
 const WIN: usize = 64 * 1024;
+/// How much is read at a time while indexing every cluster: one large sequential read instead of
+/// one per block (a two-hour file is read end to end either way).
+const INDEX_FILL: usize = 4 << 20;
 /// Source bytes damage recovery may read per file (the same bound as the Ogg demuxer's).
 const RECOVERY_BUDGET: u64 = 64 << 20;
 /// Largest EBML header element read. A real one is a few dozen bytes.
@@ -255,6 +258,8 @@ struct Io<'a, S: ByteSource + ?Sized> {
     /// the file is not asked for the rest. `len` without a limit.
     avail: u64,
     cache: &'a mut Cache,
+    /// Bytes read when the window misses ([`WIN`], or [`INDEX_FILL`] while indexing).
+    fill: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -284,7 +289,7 @@ impl Hdr {
 impl<'a, S: ByteSource + ?Sized> Io<'a, S> {
     fn new(src: &'a S, cache: &'a mut Cache) -> Self {
         let len = src.len();
-        Self { src, len, avail: len, cache }
+        Self { src, len, avail: len, cache, fill: WIN }
     }
 
     /// Up to `n` (≤ WIN) bytes at `pos` (fewer at EOF).
@@ -296,7 +301,7 @@ impl<'a, S: ByteSource + ?Sized> Io<'a, S> {
         let want_end = (pos + n as u64).min(self.len);
         let c = &*self.cache;
         if !(pos >= c.start && want_end <= c.start + c.buf.len() as u64) {
-            let window_end = (pos + WIN as u64).min(self.len);
+            let window_end = (pos + self.fill.max(n) as u64).min(self.len);
             // stay inside what is available, but never fetch less than this read needs
             let end = if self.avail > pos { window_end.min(self.avail).max(want_end) } else { want_end };
             let fill = (end - pos) as usize;
@@ -802,11 +807,77 @@ fn open_impl<S: ByteSource + ?Sized>(src: &S, opts: &OpenOptions, cache: &mut Ca
     if seg.overruns(len) {
         warn(&mut file.warnings, "Segment extends past end of file (truncated)".into());
     }
-    let mut w =
-        Walker { opts, parsed: HashMap::new(), meta_left: len, blocks_seen: false, resuming: false, lookup: None, budget: FrameBudget::new(len) };
+    // The sample tables kept from an earlier open of this very file (see `index_cache`): only
+    // the metadata is read now, and the level-1 elements that were met among the clusters.
+    let kept_at = (opts.index && !opts.verify_crc && opts.index_limit.is_none()).then(|| super::index_cache::path_for(io.src)).flatten();
+    if let Some(path) = &kept_at
+        && let Some(kept) = super::index_cache::load(path)
+    {
+        let meta = OpenOptions { index: false, verify_crc: false, ..opts.clone() };
+        let mut w = Walker::new(&meta, len);
+        io.fill = WIN;
+        w.walk(&mut io, &mut file)?;
+        let end = file.segment_end;
+        for &(id, pos) in &kept.level1 {
+            if !w.parsed.contains_key(&pos)
+                && let Some(h) = io.header(pos, end)?
+                && h.id == id
+            {
+                w.level1(&mut io, &mut file, &h, end)?;
+            }
+        }
+        file.cues.sort_by_key(|c| c.time);
+        if apply_kept(&mut file, kept) {
+            finish_tracks(&mut file);
+            return Ok(file);
+        }
+        // Not this file's after all: indexed again, from the start.
+        super::index_cache::drop_file(path);
+        return open_impl(src, opts, cache);
+    }
+    // only once the file is known to be Matroska: the clusters are read end to end in large reads
+    if opts.index {
+        io.fill = INDEX_FILL;
+    }
+    let mut w = Walker::new(opts, len);
     w.walk(&mut io, &mut file)?;
     finish_tracks(&mut file);
+    if let Some(path) = &kept_at
+        && file.indexed
+        && file.index_end.is_none()
+    {
+        let kept = super::index_cache::Kept {
+            clusters: file.clusters.clone(),
+            level1: w.level1_seen.clone(),
+            warnings: file.warnings.clone(),
+            tracks: file.tracks.iter().map(|t| (t.number, t.samples.clone())).collect(),
+        };
+        super::index_cache::save(path, &kept);
+    }
     Ok(file)
+}
+
+/// The kept tables put into `file` (opened for its metadata only): false when they do not fit it
+/// (other tracks).
+fn apply_kept(file: &mut MkvFile, kept: super::index_cache::Kept) -> bool {
+    if kept.tracks.len() != file.tracks.len() || kept.tracks.iter().zip(&file.tracks).any(|((n, _), t)| *n != t.number) {
+        return false;
+    }
+    for ((_, samples), t) in kept.tracks.into_iter().zip(file.tracks.iter_mut()) {
+        t.sync = samples.iter().enumerate().filter(|(_, s)| s.keyframe).map(|(i, _)| i as u32).collect();
+        t.samples = samples;
+    }
+    file.clusters = kept.clusters;
+    // Those of the metadata were met again; those of the clusters come from the full open.
+    for w in kept.warnings {
+        if !file.warnings.contains(&w) {
+            file.warnings.push(w);
+        }
+    }
+    file.indexed = true;
+    file.index_end = None;
+    file.resume = None;
+    true
 }
 
 struct Walker<'o> {
@@ -823,6 +894,23 @@ struct Walker<'o> {
     /// Built at the first Cluster after Tracks is parsed.
     lookup: Option<TrackIndex>,
     budget: FrameBudget,
+    /// The level-1 elements met as the walk went (id, position), kept with an index.
+    level1_seen: Vec<(u32, u64)>,
+}
+
+impl<'o> Walker<'o> {
+    fn new(opts: &'o OpenOptions, len: u64) -> Self {
+        Walker {
+            opts,
+            parsed: HashMap::new(),
+            meta_left: len,
+            blocks_seen: false,
+            resuming: false,
+            lookup: None,
+            budget: FrameBudget::new(len),
+            level1_seen: Vec::new(),
+        }
+    }
 }
 
 impl Walker<'_> {
@@ -903,6 +991,7 @@ impl Walker<'_> {
                     pos = ci.end.max(h.data_start());
                 }
                 SEEK_HEAD | INFO | TRACKS | CUES | CHAPTERS | TAGS | ATTACHMENTS => {
+                    self.level1_seen.push((h.id, h.pos));
                     pos = self.level1(io, file, &h, seg_end)?;
                 }
                 EBML | SEGMENT => break, // chained segment: only the first one is read
@@ -1154,7 +1243,7 @@ impl MkvFile {
         let mut io = Io::new(src, &mut cache);
         let budget = FrameBudget::resumed(io.len, &self.tracks);
         let mut w =
-            Walker { opts: &opts, parsed: resume.parsed, meta_left: resume.meta_left, blocks_seen: true, resuming: true, lookup: None, budget };
+            Walker { opts: &opts, parsed: resume.parsed, meta_left: resume.meta_left, blocks_seen: true, resuming: true, lookup: None, budget, level1_seen: Vec::new() };
         w.walk_from(&mut io, self, start)
     }
 

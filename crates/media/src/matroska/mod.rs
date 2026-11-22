@@ -15,6 +15,7 @@ mod demux;
 pub mod ebml;
 mod error;
 mod ids;
+mod index_cache;
 #[cfg(test)]
 mod index_limit_tests;
 mod meta;
@@ -27,6 +28,7 @@ pub use crate::source::{ByteSource, ReadSeekSource};
 pub use codec::Codec;
 pub use demux::{Demuxer, Keyframe, MkvFile, OpenOptions, Packet, SeekPoint, open, open_with};
 pub use error::{Error, Result};
+pub use index_cache::set_index_cache_dir;
 pub use meta::{
     Attachment, Chapter, ChapterDisplay, ClusterInfo, CuePoint, CuePosition, Edition, SeekEntry, SegmentInfo, SimpleTag, Tag, TagTargets,
 };

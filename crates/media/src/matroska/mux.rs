@@ -9,7 +9,7 @@ use crate::matroska::error::{Error, Result};
 use crate::matroska::ids::{
     AUDIO, BIT_DEPTH, BITS_PER_CHANNEL, BLOCK, BLOCK_DURATION, BLOCK_GROUP, CB_SUBSAMPLING_HORZ, CB_SUBSAMPLING_VERT, CHANNELS, CHROMA_SITING_HORZ,
     CHROMA_SITING_VERT, CHROMA_SUBSAMPLING_HORZ, CHROMA_SUBSAMPLING_VERT, CLUSTER, CODEC_DELAY, CODEC_ID, CODEC_PRIVATE, COLOUR,
-    CUE_CLUSTER_POSITION, CUE_POINT, CUE_TIME, CUE_TRACK, CUE_TRACK_POSITIONS, CUES, DEFAULT_DURATION, DOC_TYPE, DOC_TYPE_READ_VERSION,
+    CUE_CLUSTER_POSITION, CUE_POINT, CUE_TIME, CUE_TRACK, CUE_TRACK_POSITIONS, CUES, DEFAULT_DURATION, DISPLAY_HEIGHT, DISPLAY_WIDTH, DOC_TYPE, DOC_TYPE_READ_VERSION,
     DOC_TYPE_VERSION, DURATION, EBML, EBML_MAX_ID_LENGTH, EBML_MAX_SIZE_LENGTH, EBML_READ_VERSION, EBML_VERSION, FLAG_LACING, INFO, LANGUAGE,
     LUMINANCE_MAX, LUMINANCE_MIN, MASTERING_METADATA, MATRIX_COEFFICIENTS, MAX_CLL, MAX_FALL, MUXING_APP, NAME, PIXEL_HEIGHT, PIXEL_WIDTH, PRIMARIES,
     PRIMARY_B_X, PRIMARY_B_Y, PRIMARY_G_X, PRIMARY_G_Y, PRIMARY_R_X, PRIMARY_R_Y, RANGE, REFERENCE_BLOCK, SAMPLING_FREQUENCY, SEEK, SEEK_HEAD,
@@ -44,6 +44,8 @@ pub struct TrackSpec {
     /// own colour syntax carries only the matrix and range, so without it a Rec. 2020, P3, PQ or
     /// HLG stream reads as BT.709. Ignored without a `video_size`.
     pub color: Option<Color>,
+    /// `DisplayWidth`/`DisplayHeight` in pixels (anamorphic pictures), for video tracks.
+    pub display_size: Option<(u32, u32)>,
     /// (sampling frequency, channels, bit depth) for audio tracks.
     pub audio: Option<(f64, u64, Option<u64>)>,
     pub codec_delay_ns: u64,
@@ -61,6 +63,7 @@ impl TrackSpec {
             name: None,
             video_size: None,
             color: None,
+            display_size: None,
             audio: None,
             codec_delay_ns: 0,
             seek_pre_roll_ns: 0,
@@ -285,6 +288,10 @@ impl<W: Write + Seek> MkvWriter<W> {
                 let mut v = Vec::new();
                 el_uint(&mut v, PIXEL_WIDTH, pw as u64);
                 el_uint(&mut v, PIXEL_HEIGHT, ph as u64);
+                if let Some((dw, dh)) = t.display_size {
+                    el_uint(&mut v, DISPLAY_WIDTH, dw as u64);
+                    el_uint(&mut v, DISPLAY_HEIGHT, dh as u64);
+                }
                 if let Some(c) = &t.color {
                     el(&mut v, COLOUR, &colour(c));
                 }
@@ -658,6 +665,19 @@ mod tests {
     }
 
     /// A video track's `Colour` element reads back as it was given, and is absent when not set.
+    /// An anamorphic display size comes back as it was written.
+    #[test]
+    fn display_size_is_written() {
+        let mut v = TrackSpec::new(TrackKind::Video, "V_MPEG4/ISO/AVC");
+        v.video_size = Some((1440, 1080));
+        v.display_size = Some((1920, 1080));
+        let mut m = MkvWriter::new(Cursor::new(Vec::new()), vec![v], MuxOptions::default()).unwrap();
+        m.write_frame(0, 0, true, &[0; 4], None).unwrap();
+        let bytes = m.finish().unwrap().into_inner();
+        let video = crate::matroska::open(&bytes[..]).unwrap().tracks[0].video.clone().unwrap();
+        assert_eq!((video.display_width, video.display_height), (Some(1920), Some(1080)));
+    }
+
     #[test]
     fn colour_element_roundtrip() {
         use crate::matroska::track::MasteringMetadata;
