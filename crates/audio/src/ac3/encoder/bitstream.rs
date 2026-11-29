@@ -292,7 +292,7 @@ fn serialize(
                             leak: None,
                             dba: None,
                         };
-                        bit_allocation(&channel.exponents[block], &params, &globals, &mut bap);
+                        bit_allocation(&channel.exponents[block], &params, &globals, &mut bap, &super::super::tables::BAPTAB);
                     }
                     bap
                 })

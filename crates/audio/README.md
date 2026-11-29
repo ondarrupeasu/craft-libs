@@ -341,7 +341,8 @@ match craft_audio::decode(&bytes, None) {
 - E-AC-3: `ac3::Decoder` and `TrackDecoder` retain independent-substream decoding, so a
   7.1 programme is presented as its 5.1 compatibility downmix. Use `ac3::ProgrammeDecoder`
   with an explicit expected layout for complete six-block 7.1 access units; see below.
-  Adaptive hybrid transform and enhanced coupling return `Unsupported`.
+  The adaptive hybrid transform is decoded (Annex E §E.2.4, tables from ETSI TS 102 366
+  V1.4.1); enhanced coupling returns `Unsupported`.
 - E-AC-3 with syncframes of fewer than six blocks: a seek decodes from the start of the stream,
   because such syncframes may reuse exponents from any syncframe before them. A seek in Matroska
   E-AC-3 reads the syncframe headers of the packets before its target to find the packets' places.

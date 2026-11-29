@@ -174,7 +174,8 @@ fn eac3_headers() {
 
 #[test]
 fn eac3_tools_we_do_not_decode_are_refused() {
-    // mono, six blocks, AHT enabled and used: chexpstr D15 then reuse, so chahtinu is sent
+    // mono, six blocks, AHT enabled and used: chexpstr D15 then reuse, so chahtinu is sent — no
+    // longer refused (the rest of this frame is not a valid block, so it fails later)
     let aht = eac3_frame(0, 0, 64, 3, 1, |w| {
         w.put(1, 1); // expstre
         w.put(1, 1); // ahte
@@ -185,7 +186,7 @@ fn eac3_tools_we_do_not_decode_are_refused() {
         w.put(5, 0); // convexpstr
         w.put(1, 1); // chahtinu
     });
-    assert_eq!(Decoder::new().decode(&aht).unwrap_err(), Error::Unsupported("E-AC-3 adaptive hybrid transform".into()));
+    assert!(!matches!(Decoder::new().decode(&aht), Err(Error::Unsupported(_))));
     // stereo with coupling in block 0 using enhanced coupling
     let ecpl = eac3_frame(0, 0, 64, 3, 2, |w| {
         w.put(1, 1); // expstre
@@ -513,3 +514,4 @@ fn bits_match_the_old_bit_by_bit_reader() {
         }
     }
 }
+

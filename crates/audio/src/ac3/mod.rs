@@ -15,8 +15,9 @@
 //!
 //! [`Decoder`] handles E-AC-3 (bsid 11-16, Annex E): independent substream 0 (dependent substreams and further
 //! programs are skipped), 1 / 2 / 3 / 6 blocks per syncframe, the reduced sample rates, frame-based
-//! exponent strategies and the other frame-level syntax, and spectral extension (§E3.6). The
-//! adaptive hybrid transform and enhanced coupling are refused with [`Error::Unsupported`];
+//! exponent strategies and the other frame-level syntax, spectral extension (§E3.6) and the
+//! adaptive hybrid transform (§E.2.4: vector and gain-adaptive quantisation, the 6-point DCT
+//! across blocks; see `aht`). Enhanced coupling is refused with [`Error::Unsupported`];
 //! transient pre-noise processing data is read and not applied.
 //!
 //! [`ProgrammeDecoder`] separately assembles complete six-block E-AC-3 access units, including
@@ -31,6 +32,7 @@
 // Index loops follow the specification's pseudo-code (FilmCraft allows this lint workspace-wide).
 #![allow(clippy::needless_range_loop)]
 
+mod aht;
 mod eac3;
 mod program;
 pub use program::{ProgrammeDecoder, ProgrammeFrame};
@@ -49,7 +51,7 @@ pub enum Error {
     #[error("not an AC-3 frame")]
     NoSync,
     /// A valid stream uses a feature this decoder does not implement (bsid above 16, E-AC-3
-    /// adaptive hybrid transform, enhanced coupling, reserved stream type).
+    /// enhanced coupling, reserved stream type).
     #[error("unsupported AC-3: {0}")]
     Unsupported(String),
     /// Reserved, out-of-range or truncated syncframe data.
@@ -406,7 +408,7 @@ struct AllocParams {
 }
 
 /// The parametric bit allocation of §7.2.2 for one exponent set.
-fn bit_allocation(exp: &[u8; 256], p: &AllocParams, g: &Globals, bap: &mut [u8; 256]) {
+fn bit_allocation(exp: &[u8; 256], p: &AllocParams, g: &Globals, bap: &mut [u8; 256], baptab: &[u8; 64]) {
     let (start, end) = (p.start, p.end);
     if start >= end {
         return;
@@ -516,7 +518,7 @@ fn bit_allocation(exp: &[u8; 256], p: &AllocParams, g: &Globals, bap: &mut [u8; 
         m += floor;
         while i < lastbin {
             let addr = ((psd[i] - m) >> 5).clamp(0, 63) as usize;
-            bap[i] = tables::BAPTAB[addr];
+            bap[i] = baptab[addr];
             i += 1;
         }
         j += 1;
@@ -710,6 +712,9 @@ pub struct Decoder {
     /// E-AC-3: the block state of the last syncframe (acmod, lfeon, sample rate code), whose
     /// exponents a syncframe of fewer than six blocks may reuse.
     carry: Option<(usize, bool, usize, Box<FrameState>)>,
+    /// E-AC-3 AHT: each channel's MDCT mantissas for the six blocks of the syncframe, read in its
+    /// first block (fronts and surrounds, LFE, coupling).
+    aht: Box<[[[f32; 256]; 6]; 7]>,
 }
 
 impl Default for Decoder {
@@ -742,6 +747,7 @@ impl Decoder {
             seed: 0x1234_5678,
             apply_dynamic_range: true,
             carry: None,
+            aht: Box::new([[[0.0; 256]; 6]; 7]),
             #[cfg(test)]
             block_bit_positions: Vec::new(),
         }
@@ -1273,11 +1279,16 @@ impl Decoder {
                 AllocParams { start: 0, end: 7, fgain: FASTGAIN[f.fgaincod[LFE]], snroffset: snr(f.fsnroffst[LFE]), leak: None, dba: None },
             ));
         }
+        // AHT channels: high-efficiency pointers, once, for the mantissas of all six blocks
+        let aht = x.as_deref().map_or([false; 7], |e| e.ahtinu);
         for (ch, p) in &sets {
+            if aht[*ch] && blk > 0 {
+                continue;
+            }
             f.bap[*ch] = [0; 256];
             if !all_zero {
                 let exps = f.exps[*ch];
-                bit_allocation(&exps, p, &f.g, &mut f.bap[*ch]);
+                bit_allocation(&exps, p, &f.g, &mut f.bap[*ch], if aht[*ch] { &aht::HEBAPTAB } else { &tables::BAPTAB });
             }
         }
         // mantissas
@@ -1287,24 +1298,47 @@ impl Decoder {
         let mut cpl = [0f32; 256];
         let mut got_cpl = false;
         for ch in 0..nf {
-            for bin in 0..f.endmant[ch] {
-                let b = f.bap[ch][bin];
-                let m = if b == 0 { if f.dithflag[ch] { self.dither() } else { 0.0 } } else { mantissa(r, b, &mut gr) };
-                coefs[ch][bin] = m * 2f32.powi(-(f.exps[ch][bin] as i32));
+            if aht[ch] {
+                if blk == 0 {
+                    aht::read(r, &f.bap[ch], 0, f.endmant[ch], &mut self.aht[ch])?;
+                }
+                for bin in 0..f.endmant[ch] {
+                    coefs[ch][bin] = self.aht[ch][blk][bin] * 2f32.powi(-(f.exps[ch][bin] as i32));
+                }
+            } else {
+                for bin in 0..f.endmant[ch] {
+                    let b = f.bap[ch][bin];
+                    let m = if b == 0 { if f.dithflag[ch] { self.dither() } else { 0.0 } } else { mantissa(r, b, &mut gr) };
+                    coefs[ch][bin] = m * 2f32.powi(-(f.exps[ch][bin] as i32));
+                }
             }
             if f.cplinu && f.chincpl[ch] && !got_cpl {
                 got_cpl = true;
-                for bin in f.cplstrtmant()..f.cplendmant() {
-                    let b = f.bap[CPL][bin];
-                    // zero-bit coupling mantissas are dithered per channel when decoupling
-                    cpl[bin] = if b == 0 { f32::NAN } else { mantissa(r, b, &mut gr) };
+                if aht[CPL] {
+                    if blk == 0 {
+                        aht::read(r, &f.bap[CPL], f.cplstrtmant(), f.cplendmant(), &mut self.aht[CPL])?;
+                    }
+                    cpl[f.cplstrtmant()..f.cplendmant()].copy_from_slice(&self.aht[CPL][blk][f.cplstrtmant()..f.cplendmant()]);
+                } else {
+                    for bin in f.cplstrtmant()..f.cplendmant() {
+                        let b = f.bap[CPL][bin];
+                        // zero-bit coupling mantissas are dithered per channel when decoupling
+                        cpl[bin] = if b == 0 { f32::NAN } else { mantissa(r, b, &mut gr) };
+                    }
                 }
             }
         }
         if lfeon {
+            if aht[LFE] && blk == 0 {
+                aht::read(r, &f.bap[LFE], 0, 7, &mut self.aht[LFE])?;
+            }
             for bin in 0..7 {
-                let b = f.bap[LFE][bin];
-                let m = if b == 0 { 0.0 } else { mantissa(r, b, &mut gr) };
+                let m = if aht[LFE] {
+                    self.aht[LFE][blk][bin]
+                } else {
+                    let b = f.bap[LFE][bin];
+                    if b == 0 { 0.0 } else { mantissa(r, b, &mut gr) }
+                };
                 coefs[LFE][bin] = m * 2f32.powi(-(f.exps[LFE][bin] as i32));
             }
         }
